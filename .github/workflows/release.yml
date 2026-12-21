@@ -147,7 +147,7 @@ jobs:
             platform: windows
             binary: ytdownloader-gui.exe
             artifact: ytdownloader-windows.exe
-            tauri_asset: cargo-tauri-x86_64-pc-windows-msvc.zip     # inferred — verify
+            tauri_asset: cargo-tauri-x86_64-pc-windows-msvc.zip     # confirmed
 
     steps:
       - uses: actions/checkout@v4
@@ -174,17 +174,31 @@ jobs:
           workspaces: src-tauri
           shared-key: ${{ matrix.platform }}
 
-      - name: Install Tauri CLI
+      # The prebuilt CLI is unpacked with a tool each runner is known to have:
+      # tar on Linux, PowerShell's Expand-Archive on Windows. Git Bash on the
+      # Windows runner has no `unzip`, which is why the two are separate steps.
+      - name: Install Tauri CLI (Linux)
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           BASE="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}"
-          ASSET="${{ matrix.tauri_asset }}"
-          curl -fL "${BASE}/${ASSET}" -o tauri-cli-asset
-          case "${ASSET}" in
-            *.tgz|*.tar.gz) tar -xz -f tauri-cli-asset -C ~/.cargo/bin ;;
-            *.zip)          unzip -o tauri-cli-asset -d ~/.cargo/bin    ;;
-          esac
+          curl -fL "${BASE}/${{ matrix.tauri_asset }}" -o tauri-cli-asset
+          tar -xz -f tauri-cli-asset -C ~/.cargo/bin
           rm tauri-cli-asset
+
+      # Expand-Archive only accepts a path ending in .zip, so the download keeps
+      # its extension. The runner's pwsh stops on the first error, so a failed
+      # download (the equivalent of `curl -f`) or extraction fails the step.
+      - name: Install Tauri CLI (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $base = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$env:TAURI_CLI_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP 'tauri-cli.zip'
+          Invoke-WebRequest -Uri "$base/${{ matrix.tauri_asset }}" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $HOME '.cargo\bin') -Force
+          Remove-Item $zip
 
       # --no-bundle skips .deb / .AppImage / .msi / .dmg — binary only.
       # The binary's version is src-tauri/Cargo.toml's, the same one the
