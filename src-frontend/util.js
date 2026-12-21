@@ -127,9 +127,18 @@ export function describeQuality(quality) {
 
 // ── Inputs ───────────────────────────────────────────────────────────────────
 
+/** Digits the hours part of `HH:MM:SS` may have; mirrors `MAX_HOUR_DIGITS` in `util.rs`. */
+const MAX_HOUR_DIGITS = 3;
+
+/** Longest clock text a time box takes: `HHH:MM:SS`. */
+export const CLOCK_MAX_LENGTH = MAX_HOUR_DIGITS + ':MM:SS'.length;
+
 /**
  * Strips non-digit/colon characters live, preserving the cursor position
- * relative to the retained characters.
+ * relative to the retained characters. The first part may hold three digits,
+ * since it is the hours of `HHH:MM:SS` once a colon follows; the others are
+ * capped at two. Whether a lone three-digit part is acceptable is left to
+ * `normaliseClock` and the backend.
  */
 export function sanitiseTimestamp(el) {
   const pos = el.selectionStart ?? el.value.length;
@@ -139,7 +148,7 @@ export function sanitiseTimestamp(el) {
     .replace(/::+/g, ':')
     .split(':')
     .slice(0, 3)
-    .map(seg => seg.slice(0, 2))
+    .map((seg, i) => seg.slice(0, i === 0 ? MAX_HOUR_DIGITS : 2))
     .join(':');
   if (cleaned !== original) {
     const newPos = original.slice(0, pos).replace(/[^\d:]/g, '').length;
@@ -150,15 +159,21 @@ export function sanitiseTimestamp(el) {
 
 /**
  * `SS`, `MM:SS` or `HH:MM:SS` as `HH:MM:SS`, by the same rules as the backend's
- * `parse_clock`: one or two digits per segment, hours below 24, minutes and
- * seconds below 60. `null` for anything else, which the caller leaves as typed
- * for the backend to report.
+ * `parse_clock`: minutes and seconds are one or two digits below 60; hours,
+ * which only the three-part form has, are one to three digits. `null` for
+ * anything else, which the caller leaves as typed for the backend to report.
  */
 export function normaliseClock(text) {
   const segments = text.trim().split(':');
-  if (segments.length > 3 || !segments.every(seg => /^\d{1,2}$/.test(seg))) return null;
+  if (segments.length > 3) return null;
+  // Only the hours of the three-part form may use the third digit.
+  const widthOf = i => (segments.length === 3 && i === 0 ? MAX_HOUR_DIGITS : 2);
+  const wellFormed = segments.every(
+    (seg, i) => seg.length >= 1 && seg.length <= widthOf(i) && /^\d+$/.test(seg),
+  );
+  if (!wellFormed) return null;
   const [hours, minutes, seconds] = [...Array(3 - segments.length).fill(0), ...segments.map(Number)];
-  if (hours >= 24 || minutes >= 60 || seconds >= 60) return null;
+  if (minutes >= 60 || seconds >= 60) return null;
   return [hours, minutes, seconds].map(n => String(n).padStart(2, '0')).join(':');
 }
 

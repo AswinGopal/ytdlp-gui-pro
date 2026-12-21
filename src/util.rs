@@ -26,10 +26,21 @@ pub fn seconds_to_hms(sec: f64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
+/// Digits the hours part of `HH:MM:SS` may have. Every other part is at most
+/// two digits. Keep in step with `MAX_HOUR_DIGITS` in `util.js`.
+const MAX_HOUR_DIGITS: usize = 3;
+
+/// The largest value `parse_clock` accepts (`999:59:59`), in seconds. Anything
+/// `seconds_to_hms` writes for a value up to this reads back through
+/// `parse_clock`, which is what lets a stored range be validated again.
+pub const MAX_CLOCK_SECS: u32 = 999 * 3600 + 59 * 60 + 59;
+
 /// Parses a hand-typed clock value — `SS`, `MM:SS` or `HH:MM:SS` — into whole
-/// seconds. Every segment is one or two ASCII digits; hours must be below 24
-/// and minutes / seconds below 60. Anything else (empty segments, signs,
-/// floats, `NaN`) is rejected rather than coerced.
+/// seconds. Minutes and seconds are one or two ASCII digits below 60. Hours,
+/// which only the three-part form has, are one to three digits with no
+/// further limit, so a clip can sit anywhere in a multi-day broadcast.
+/// Anything else (empty segments, signs, floats, `NaN`) is rejected rather
+/// than coerced.
 pub fn parse_clock(s: &str) -> Option<u32> {
     let segments: Vec<&str> = s.split(':').collect();
     if segments.len() > 3 {
@@ -37,15 +48,16 @@ pub fn parse_clock(s: &str) -> Option<u32> {
     }
     let mut nums = [0u32; 3];
     let offset = 3 - segments.len();
-    for (slot, seg) in nums[offset..].iter_mut().zip(&segments) {
-        if seg.is_empty() || seg.len() > 2 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+    for (at, (slot, seg)) in nums[offset..].iter_mut().zip(&segments).enumerate() {
+        // Slot 0 is the hours, which exist only in the three-part form.
+        let max_digits = if offset + at == 0 { MAX_HOUR_DIGITS } else { 2 };
+        if seg.is_empty() || seg.len() > max_digits || !seg.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         *slot = seg.parse().ok()?;
     }
     let [h, m, sec] = nums;
-    let in_range = h < 24 && m < 60 && sec < 60;
-    in_range.then_some(h * 3600 + m * 60 + sec)
+    (m < 60 && sec < 60).then_some(h * 3600 + m * 60 + sec)
 }
 
 /// Returns `true` when `name`'s stem (the portion before the first `.`)
@@ -134,9 +146,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_clock_accepts_hours_beyond_a_day() {
+        assert_eq!(parse_clock("24:00:00"), Some(86_400));
+        assert_eq!(parse_clock("48:30:15"), Some(48 * 3600 + 30 * 60 + 15));
+        assert_eq!(parse_clock("100:00:00"), Some(360_000));
+        assert_eq!(parse_clock("999:59:59"), Some(MAX_CLOCK_SECS));
+    }
+
+    #[test]
     fn parse_clock_rejects_everything_else() {
-        for bad in ["", ":", "1::2", "60", "1:60", "24:00:00", "1:2:3:4", "-1", "1.5", "NaN", "inf", "123", "a:b"] {
+        for bad in [
+            "", ":", "1::2", "60", "1:60", "1:2:3:4", "-1", "1.5", "NaN", "inf", "123", "a:b",
+            // Only the hours of the three-part form may have a third digit,
+            // and no part may be wider than that.
+            "1000:00:00", "100:00", "1:100:00", "1:00:100",
+            // Minutes and seconds stop at 59 in every form.
+            "1:60:00", "1:00:60", "100:60:00",
+        ] {
             assert_eq!(parse_clock(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_seconds_to_hms_writes_up_to_the_maximum_reads_back() {
+        for secs in [0, 59, 3_600, 86_399, 86_400, 180_000, 360_000, MAX_CLOCK_SECS] {
+            assert_eq!(parse_clock(&seconds_to_hms(f64::from(secs))), Some(secs), "{secs}");
         }
     }
 

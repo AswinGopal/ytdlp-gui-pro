@@ -7,7 +7,7 @@
 import { api, onQueueEvent } from './api.js';
 import {
   h, iconEl, iconHtml, formatBytes, formatSize, formatSpeed, formatClockFloor, normaliseClock,
-  sanitiseTimestamp, renderStatus,
+  sanitiseTimestamp, renderStatus, CLOCK_MAX_LENGTH,
 } from './util.js';
 import {
   openQualityDropdown, openChapterPicker, openMenu,
@@ -33,7 +33,9 @@ const els = {};
 
 // ── Scope drafts ─────────────────────────────────────────────────────────────
 // The scope controls hold a *draft* that may be incomplete (Timeline chosen
-// but no end time yet). Only a complete draft is sent to the backend.
+// but no times yet). Leaving a time box saves the range once its End is
+// filled in; Play saves whatever the boxes hold, and the backend turns an
+// empty End into the end of the video.
 
 function draftFromSpec(spec) {
   const s = spec.scope;
@@ -139,7 +141,8 @@ class Row {
     this.bar = h('progress', { class: 'q-bar hidden', max: 100, value: 0 });
 
     this.tsStart = this.timeInput('Start (HH:MM:SS) — empty means the beginning', '00:00:00', 'start');
-    // The placeholder becomes the video's length once it is known (see renderScope).
+    // The placeholder and tooltip follow the video's length once it is known
+    // (see renderScope).
     this.tsEnd = this.timeInput('End (HH:MM:SS)', 'HH:MM:SS', 'end');
     this.tsBox = h('div', { class: 'q-ts hidden' },
       h('label', {}, 'Start', this.tsStart),
@@ -180,7 +183,7 @@ class Row {
 
   timeInput(label, placeholder, field) {
     return h('input', {
-      type: 'text', class: 'ts-input', placeholder, maxLength: 8, title: label, 'aria-label': label, autocomplete: 'off',
+      type: 'text', class: 'ts-input', placeholder, maxLength: CLOCK_MAX_LENGTH, title: label, 'aria-label': label, autocomplete: 'off',
       onInput: e => {
         sanitiseTimestamp(e.target);
         this.draft[field] = e.target.value;
@@ -314,10 +317,15 @@ class Row {
     this.chBtn.classList.toggle('hidden', draft.kind !== 'chapters');
 
     // The latest end time the backend accepts is the video's length cut to
-    // whole seconds, shown as the End placeholder. Unknown length: a neutral
-    // placeholder, since the backend sets no bound either.
+    // whole seconds, shown as the End placeholder. Leaving End empty means
+    // exactly that time, which needs the length: with it unknown, a neutral
+    // placeholder and an End that has to be typed.
     const duration = job.meta?.duration;
-    this.tsEnd.placeholder = Number.isFinite(duration) ? formatClockFloor(duration) : 'HH:MM:SS';
+    const lengthKnown = Number.isFinite(duration);
+    const endLabel = lengthKnown ? 'End (HH:MM:SS) — empty means the end of the video' : 'End (HH:MM:SS)';
+    this.tsEnd.placeholder = lengthKnown ? formatClockFloor(duration) : 'HH:MM:SS';
+    this.tsEnd.title = endLabel;
+    this.tsEnd.setAttribute('aria-label', endLabel);
 
     for (const [input, field] of [[this.tsStart, 'start'], [this.tsEnd, 'end']]) {
       // Not tied to `busy`: disabling an input drops focus, which would break
@@ -367,9 +375,10 @@ class Row {
     const scopeChanged = !sameScope(this.job.spec.scope, job.spec.scope);
     this.job = job;
     if (scopeChanged) {
-      // The backend normalises what was sent (e.g. `1:30` → `00:01:30`), so
-      // adopt its version — except in a box holding text typed since it was
-      // last saved, which may already be newer than this snapshot.
+      // The backend normalises what was sent (e.g. `1:30` → `00:01:30`, an
+      // empty End → the video's end), so adopt its version — except in a box
+      // holding text typed since it was last saved, which may already be
+      // newer than this snapshot.
       const fresh = draftFromSpec(job.spec);
       for (const field of ['start', 'end']) {
         if (this.edited[field]) fresh[field] = this.draft[field];
@@ -431,6 +440,8 @@ class Row {
 
   commitTimeline() {
     const { draft, job } = this;
+    // An empty End is left for Play. Saving it here would fill the box in
+    // with the video's end just as the user tabs into it to type one.
     if (draft.kind !== 'timeline' || !draft.end.trim()) return;
     const saved = job.spec.scope;
     if (saved.kind === 'timeline' && saved.start === draft.start.trim() && saved.end === draft.end.trim()) return;

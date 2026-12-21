@@ -100,7 +100,10 @@ pub enum Quality {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Scope {
     Full,
-    /// `HH:MM:SS` bounds once validated; an empty `start` means the beginning.
+    /// `HH:MM:SS` bounds once validated. An empty `start` means the
+    /// beginning and an empty `end` means the end of the video; validation
+    /// turns the latter into a concrete time, so a validated range always has
+    /// both bounds.
     Timeline { start: String, end: String },
     /// Zero-based indices into the video's chapter list.
     Chapters { selected: Vec<usize> },
@@ -155,32 +158,70 @@ impl Quality {
     }
 }
 
+/// The error for a start or end box the clock parser rejected; `which` is
+/// `"Start"` or `"End"`. It states the rule that is easy to trip over
+/// (minutes and seconds stop at 59), which the list of accepted forms alone
+/// does not say.
+fn clock_error(which: &str) -> anyhow::Error {
+    anyhow!("{which} time — use SS, MM:SS, or HH:MM:SS (minutes and seconds below 60).")
+}
+
+/// What an empty end time stands for: the video's length cut to whole
+/// seconds, the latest end the validation of an explicit one accepts. It
+/// needs the length, so with none known an end time must be typed.
+///
+/// The result is written to the range as `HH:MM:SS`, so a video longer than
+/// `util::MAX_CLOCK_SECS` is refused: its end could not be read back the next
+/// time the range is validated.
+fn end_of_video(duration: Option<f64>, start_secs: u32) -> Result<u32> {
+    let length = duration.ok_or_else(|| anyhow!("Enter an end time."))?.floor();
+    ensure!(
+        length <= f64::from(util::MAX_CLOCK_SECS),
+        "This video is too long to leave the end time empty. Enter an end time."
+    );
+    let length = length as u32;
+    ensure!(
+        start_secs < length,
+        "Start time must be before the end of the video ({}).",
+        util::seconds_to_hms(f64::from(length))
+    );
+    Ok(length)
+}
+
 impl Scope {
     /// Validates against the video's chapter count and duration (when the
     /// extractor reports one) and returns the normalised scope: timestamps as
     /// `HH:MM:SS`, chapter indices sorted and de-duplicated.
+    ///
+    /// A timeline needs a start or an end: an empty start means the
+    /// beginning, an empty end the end of the video (resolved here to a
+    /// concrete time, see `end_of_video`). With neither, the range would be
+    /// the whole video, which is the `Full` scope's job.
     pub fn validated(&self, chapter_count: usize, duration: Option<f64>) -> Result<Scope> {
         match self {
             Scope::Full => Ok(Scope::Full),
             Scope::Timeline { start, end } => {
                 let (start, end) = (start.trim(), end.trim());
-                ensure!(!end.is_empty(), "Enter an end time.");
+                ensure!(!start.is_empty() || !end.is_empty(), "Enter a start or end time.");
                 let start_secs = if start.is_empty() {
                     0
                 } else {
-                    util::parse_clock(start)
-                        .ok_or_else(|| anyhow!("Start time — use SS, MM:SS, or HH:MM:SS."))?
+                    util::parse_clock(start).ok_or_else(|| clock_error("Start"))?
                 };
-                let end_secs = util::parse_clock(end)
-                    .ok_or_else(|| anyhow!("End time — use SS, MM:SS, or HH:MM:SS."))?;
-                ensure!(end_secs > start_secs, "End time must be after start time.");
-                if let Some(d) = duration {
-                    ensure!(
-                        f64::from(end_secs) <= d,
-                        "End time exceeds video length ({}).",
-                        util::seconds_to_hms(d)
-                    );
-                }
+                let end_secs = if end.is_empty() {
+                    end_of_video(duration, start_secs)?
+                } else {
+                    let end_secs = util::parse_clock(end).ok_or_else(|| clock_error("End"))?;
+                    ensure!(end_secs > start_secs, "End time must be after start time.");
+                    if let Some(d) = duration {
+                        ensure!(
+                            f64::from(end_secs) <= d,
+                            "End time exceeds video length ({}).",
+                            util::seconds_to_hms(d)
+                        );
+                    }
+                    end_secs
+                };
                 Ok(Scope::Timeline {
                     start: util::seconds_to_hms(f64::from(start_secs)),
                     end: util::seconds_to_hms(f64::from(end_secs)),
@@ -437,7 +478,69 @@ mod tests {
         let backwards = Scope::Timeline { start: "2:00".into(), end: "1:00".into() };
         assert!(backwards.validated(0, None).is_err());
         let no_end = Scope::Timeline { start: "0:10".into(), end: " ".into() };
-        assert!(no_end.validated(0, None).is_err());
+        assert!(no_end.validated(0, None).is_err(), "an open end needs the video's length");
+    }
+
+    #[test]
+    fn an_empty_end_means_the_end_of_the_video() {
+        let open = Scope::Timeline { start: "0:10".into(), end: "".into() };
+        // The length is cut to whole seconds, as the End placeholder shows it.
+        let resolved = open.validated(0, Some(90.7)).unwrap();
+        assert_eq!(resolved, Scope::Timeline { start: "00:00:10".into(), end: "00:01:30".into() });
+        // What is stored validates to itself.
+        assert_eq!(resolved.validated(0, Some(90.7)).unwrap(), resolved);
+
+        // A start at or past the end leaves nothing to download.
+        let past = Scope::Timeline { start: "1:30".into(), end: "".into() };
+        assert!(past.validated(0, Some(90.7)).is_err());
+
+        // Without a known length there is no end to resolve to.
+        assert_eq!(open.validated(0, None).unwrap_err().to_string(), "Enter an end time.");
+    }
+
+    #[test]
+    fn a_timeline_needs_a_start_or_an_end() {
+        let neither = Scope::Timeline { start: " ".into(), end: "".into() };
+        assert_eq!(
+            neither.validated(0, Some(90.0)).unwrap_err().to_string(),
+            "Enter a start or end time."
+        );
+        assert!(neither.validated(0, None).is_err());
+    }
+
+    #[test]
+    fn clips_may_sit_beyond_the_first_24_hours() {
+        let fifty_hours = 50.0 * 3600.0;
+        let clip = Scope::Timeline { start: "30:00:00".into(), end: "49:30:15".into() };
+        assert_eq!(
+            clip.validated(0, Some(fifty_hours)).unwrap(),
+            Scope::Timeline { start: "30:00:00".into(), end: "49:30:15".into() }
+        );
+        let open = Scope::Timeline { start: "30:00:00".into(), end: "".into() };
+        assert_eq!(
+            open.validated(0, Some(fifty_hours)).unwrap(),
+            Scope::Timeline { start: "30:00:00".into(), end: "50:00:00".into() }
+        );
+        // Past the end of the video is still refused.
+        let past = Scope::Timeline { start: "1:00:00".into(), end: "51:00:00".into() };
+        assert!(past.validated(0, Some(fifty_hours)).is_err());
+
+        // Hours stop at three digits, so an open end on a video longer than
+        // that is refused instead of written as a time that cannot be read back.
+        let endless = Scope::Timeline { start: "0:10".into(), end: "".into() };
+        assert!(endless.validated(0, Some(f64::from(util::MAX_CLOCK_SECS) + 10.0)).is_err());
+    }
+
+    #[test]
+    fn a_rejected_clock_names_the_rule() {
+        let bad_start = Scope::Timeline { start: "1:75".into(), end: "2:00".into() };
+        let msg = bad_start.validated(0, None).unwrap_err().to_string();
+        assert!(msg.starts_with("Start time"), "{msg}");
+        assert!(msg.contains("minutes and seconds below 60"), "{msg}");
+
+        let bad_end = Scope::Timeline { start: "".into(), end: "1000:00:00".into() };
+        let msg = bad_end.validated(0, None).unwrap_err().to_string();
+        assert!(msg.starts_with("End time"), "{msg}");
     }
 
     #[test]
